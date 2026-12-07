@@ -9,10 +9,10 @@ app.use(express.static('public'));
 
 const PORT = process.env.PORT || 3000;
 const MAX_PLAYERS = 4;
+const MIN_PLAYERS = 2;
 const TICK = 1000 / 60;
 const WORLD = { width: 1800, height: 960, floor: 880 };
 
-// Original weapon roster: each name has its own look, rate, speed and damage.
 const WEAPONS = [
   ['Pistola Prisma','pistol',18,340,760,5,0.025,1],
   ['Doble Chispa','dual',12,180,740,4,0.06,1],
@@ -51,126 +51,170 @@ const drops = new Map();
 let bullets = [];
 let currentMap = MAPS[0];
 let matchStarted = false;
+let startTimer = null;
 let winnerTimer = null;
 
-function choose(list) { return list[Math.floor(Math.random()*list.length)]; }
-function spawnFor(index) { return {x:180 + index*470, y:WORLD.floor-54}; }
-function publicMap() { return {id:currentMap.id,name:currentMap.name,sky:currentMap.sky,far:currentMap.far,ground:currentMap.ground,accent:currentMap.accent,platforms:currentMap.platforms}; }
+function choose(list) { return list[Math.floor(Math.random() * list.length)]; }
+function publicMap() {
+  return { id:currentMap.id, name:currentMap.name, sky:currentMap.sky, far:currentMap.far, ground:currentMap.ground, accent:currentMap.accent, platforms:currentMap.platforms };
+}
+function spawnPosition(playerIndex = 0) {
+  const lanes = [120, 500, 880, 1260, 1640];
+  const occupied = [...players.values()].filter(p => p.alive).map(p => p.x);
+  const ranked = lanes.map(x => ({x, clearance: occupied.length ? Math.min(...occupied.map(otherX => Math.abs(x - otherX))) : Infinity}));
+  ranked.sort((a,b) => b.clearance - a.clearance || a.x - b.x);
+  const chosen = ranked[playerIndex % ranked.length];
+  return { x: chosen.x, y: WORLD.floor - 54 };
+}
+function scheduleMatchStart() {
+  if (players.size < MIN_PLAYERS || matchStarted || startTimer || winnerTimer) return;
+  startTimer = setTimeout(() => {
+    startTimer = null;
+    if (players.size >= MIN_PLAYERS && !matchStarted) beginMatch();
+  }, 1200);
+}
 function beginMatch() {
-  if (players.size < MAX_PLAYERS) return;
+  if (players.size < MIN_PLAYERS) return;
+  clearTimeout(startTimer);
+  startTimer = null;
   clearTimeout(winnerTimer);
   winnerTimer = null;
   matchStarted = true;
   currentMap = choose(MAPS);
   bullets = [];
   drops.clear();
-  [...players.values()].forEach((p,i)=>{
-    const pos=spawnFor(i);
-    Object.assign(p,pos,{vx:0,vy:0,health:100,alive:true,grounded:false,weapon:choose(WEAPONS),lastShot:0,angle:0,kills:0,input:{left:false,right:false,jump:false}});
+  [...players.values()].forEach((p, i) => {
+    const pos = { x: [120, 500, 880, 1260][i], y: WORLD.floor - 54 };
+    Object.assign(p, pos, { vx:0, vy:0, health:100, alive:true, grounded:false, weapon:choose(WEAPONS), lastShot:0, angle:0, kills:0, input:{left:false,right:false,jump:false} });
   });
-  io.emit('matchStarted',{map:publicMap()});
+  io.emit('matchStarted', { map:publicMap() });
 }
-function dropWeapon(weapon,x,y) {
-  const id=`drop-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  drops.set(id,{id,weapon:{...weapon},x,y});
+function addLatePlayerToMatch(player) {
+  const pos = spawnPosition();
+  Object.assign(player, pos, { vx:0, vy:0, health:100, alive:true, grounded:false, weapon:choose(WEAPONS), lastShot:0, angle:0, kills:0, input:{left:false,right:false,jump:false} });
+  io.emit('playerJoined', { playerId:player.id, playerName:player.name });
 }
-function alivePlayers() { return [...players.values()].filter(p=>p.alive); }
+function dropWeapon(weapon, x, y) {
+  const id = `drop-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  drops.set(id, { id, weapon:{...weapon}, x, y });
+}
+function alivePlayers() { return [...players.values()].filter(p => p.alive); }
 function finishIfNeeded() {
-  const alive=alivePlayers();
-  if (matchStarted && players.size >= 2 && alive.length <= 1) {
-    matchStarted=false;
-    if (alive[0]) io.emit('matchWon',{winnerId:alive[0].id,winnerName:alive[0].name});
-    else io.emit('matchWon',{winnerId:null,winnerName:'Nadie'});
-    winnerTimer=setTimeout(()=>{if(players.size>=2) beginMatch();},6000);
+  const alive = alivePlayers();
+  if (matchStarted && players.size >= MIN_PLAYERS && alive.length <= 1) {
+    matchStarted = false;
+    io.emit('matchWon', { winnerId:alive[0]?.id || null, winnerName:alive[0]?.name || 'Nadie' });
+    winnerTimer = setTimeout(() => {
+      winnerTimer = null;
+      if (players.size >= MIN_PLAYERS) beginMatch();
+      else scheduleMatchStart();
+    }, 6000);
   }
 }
 
 io.on('connection', socket => {
   if (players.size >= MAX_PLAYERS) { socket.emit('serverFull'); socket.disconnect(true); return; }
-  const index=players.size;
-  const pos=spawnFor(index);
-  const player={id:socket.id,name:`Jugador ${index+1}`,x:pos.x,y:pos.y,vx:0,vy:0,health:100,alive:true,grounded:false,weapon:choose(WEAPONS),lastShot:0,angle:0,kills:0,input:{left:false,right:false,jump:false}};
-  players.set(socket.id,player);
-  socket.emit('init',{id:socket.id,world:WORLD,map:publicMap(),waitingFor:MAX_PLAYERS-players.size});
-  if(players.size===MAX_PLAYERS) setTimeout(beginMatch,1200);
+  const index = players.size;
+  const pos = { x:[120,500,880,1260][index], y:WORLD.floor-54 };
+  const player = { id:socket.id, name:`Jugador ${index+1}`, x:pos.x, y:pos.y, vx:0, vy:0, health:100, alive:true, grounded:false, weapon:choose(WEAPONS), lastShot:0, angle:0, kills:0, input:{left:false,right:false,jump:false} };
+  players.set(socket.id, player);
+  if (matchStarted) addLatePlayerToMatch(player);
+  socket.emit('init', { id:socket.id, world:WORLD, map:publicMap(), waitingFor:Math.max(0,MIN_PLAYERS-players.size), matchStarted });
+  scheduleMatchStart();
 
-  socket.on('name',name=>{if(typeof name==='string'&&name.trim()) player.name=name.trim().slice(0,16);});
-  socket.on('input',input=>{
-    if(!player.alive || !input || typeof input!=='object') return;
-    player.input={left:!!input.left,right:!!input.right,jump:!!input.jump};
-    if(Number.isFinite(input.angle)) player.angle=Math.max(-Math.PI,Math.min(Math.PI,input.angle));
-    if(input.shoot) shoot(player);
+  socket.on('name', name => {
+    if (typeof name === 'string' && name.trim()) player.name = name.trim().slice(0,16);
   });
-  socket.on('pickup',({id,accept}={})=>{
-    if(!player.alive) return;
-    const drop=drops.get(id);
-    if(!drop || Math.hypot(player.x+21-drop.x,player.y+28-drop.y)>82) return;
-    if(accept===true){
-      const old=player.weapon;
-      player.weapon={...drop.weapon};
+  socket.on('input', input => {
+    if (!player.alive || !input || typeof input !== 'object') return;
+    player.input = { left:!!input.left, right:!!input.right, jump:!!input.jump };
+    if (Number.isFinite(input.angle)) player.angle = Math.max(-Math.PI, Math.min(Math.PI, input.angle));
+    if (input.shoot) shoot(player);
+  });
+  socket.on('pickup', ({id,accept} = {}) => {
+    if (!player.alive) return;
+    const drop = drops.get(id);
+    if (!drop || Math.hypot(player.x+21-drop.x, player.y+27-drop.y) > 82) return;
+    if (accept === true) {
+      const old = player.weapon;
+      player.weapon = {...drop.weapon};
       drops.delete(id);
-      if(old) dropWeapon(old,player.x+21,player.y+28);
+      if (old) dropWeapon(old, player.x+21, player.y+27);
     }
   });
-  socket.on('disconnect',()=>{
+  socket.on('disconnect', () => {
     players.delete(socket.id);
-    if(players.size<2){matchStarted=false;clearTimeout(winnerTimer);winnerTimer=null;}
-    else finishIfNeeded();
+    if (players.size < MIN_PLAYERS) {
+      matchStarted = false;
+      clearTimeout(startTimer); startTimer = null;
+      clearTimeout(winnerTimer); winnerTimer = null;
+    } else {
+      finishIfNeeded();
+      scheduleMatchStart();
+    }
   });
 });
 
-function shoot(player){
-  if(!matchStarted || !player.alive) return;
-  const now=Date.now();
-  if(now-player.lastShot<player.weapon.fireRate) return;
-  player.lastShot=now;
-  const w=player.weapon;
-  for(let i=0;i<(w.pellets||1);i++){
-    const angle=player.angle+(Math.random()-.5)*w.spread*2;
-    bullets.push({x:player.x+21+Math.cos(angle)*28,y:player.y+27+Math.sin(angle)*20,vx:Math.cos(angle)*w.speed,vy:Math.sin(angle)*w.speed,damage:w.damage,owner:player.id,radius:w.size,kind:w.kind,life:1800});
+function shoot(player) {
+  if (!matchStarted || !player.alive) return;
+  const now = Date.now();
+  if (now-player.lastShot < player.weapon.fireRate) return;
+  player.lastShot = now;
+  const w = player.weapon;
+  for (let i=0; i<(w.pellets||1); i++) {
+    const angle = player.angle + (Math.random()-.5)*w.spread*2;
+    bullets.push({ x:player.x+21+Math.cos(angle)*28, y:player.y+27+Math.sin(angle)*20, vx:Math.cos(angle)*w.speed, vy:Math.sin(angle)*w.speed, damage:w.damage, owner:player.id, radius:w.size, kind:w.kind, life:1800 });
   }
 }
 
-let last=Date.now();
-setInterval(()=>{
-  const now=Date.now();
-  const dt=Math.min(.04,(now-last)/1000); last=now;
-  if(matchStarted){
-    for(const p of players.values()){
-      if(!p.alive) continue;
-      const dir=(p.input.right?1:0)-(p.input.left?1:0);
-      p.vx=dir*270;
-      p.x=Math.max(0,Math.min(WORLD.width-42,p.x+p.vx*dt));
-      if(p.input.jump && p.grounded){p.vy=-590;p.grounded=false;}
-      p.vy=Math.min(900,p.vy+1500*dt);
-      const oldBottom=p.y+54;
-      p.y+=p.vy*dt;
-      p.grounded=false;
-      if(p.vy>=0){
-        for(const [x,y,w,h] of currentMap.platforms){
-          if(p.x+42>x && p.x<x+w && oldBottom<=y+8 && p.y+54>=y){p.y=y-54;p.vy=0;p.grounded=true;}
+let last = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  const dt = Math.min(.04, (now-last)/1000); last = now;
+  if (matchStarted) {
+    for (const p of players.values()) {
+      if (!p.alive) continue;
+      const dir = (p.input.right?1:0) - (p.input.left?1:0);
+      p.vx = dir*270;
+      p.x = Math.max(0, Math.min(WORLD.width-42, p.x+p.vx*dt));
+      if (p.input.jump && p.grounded) { p.vy=-590; p.grounded=false; }
+      p.vy = Math.min(900,p.vy+1500*dt);
+      const oldBottom = p.y+54;
+      p.y += p.vy*dt;
+      p.grounded = false;
+      if (p.vy >= 0) {
+        for (const [x,y,w,h] of currentMap.platforms) {
+          if (p.x+42>x && p.x<x+w && oldBottom<=y+8 && p.y+54>=y) { p.y=y-54; p.vy=0; p.grounded=true; }
         }
-        if(p.y+54>=WORLD.floor){p.y=WORLD.floor-54;p.vy=0;p.grounded=true;}
+        if (p.y+54 >= WORLD.floor) { p.y=WORLD.floor-54; p.vy=0; p.grounded=true; }
       }
-      if(p.y>WORLD.height+100){p.health=0;p.alive=false;dropWeapon(p.weapon,p.x,p.y);io.emit('playerDied',{victimId:p.id,killerId:null});}
+      if (p.y > WORLD.height+100) {
+        p.health=0; p.alive=false; dropWeapon(p.weapon,p.x,p.y);
+        io.emit('playerDied',{victimId:p.id,killerId:null});
+        finishIfNeeded();
+      }
     }
-    for(let i=bullets.length-1;i>=0;i--){
-      const b=bullets[i];
-      b.x+=b.vx*dt;b.y+=b.vy*dt;b.life-=dt*1000;
-      if(b.x<0||b.x>WORLD.width||b.y<0||b.y>WORLD.height||b.life<=0){bullets.splice(i,1);continue;}
-      let hitPlatform=currentMap.platforms.some(([x,y,w,h])=>b.x>=x&&b.x<=x+w&&b.y>=y-4&&b.y<=y+h);
-      if(hitPlatform){bullets.splice(i,1);continue;}
-      for(const target of players.values()){
-        if(!target.alive||target.id===b.owner) continue;
-        if(b.x>target.x-6&&b.x<target.x+48&&b.y>target.y-6&&b.y<target.y+60){
-          bullets.splice(i,1);target.health-=b.damage;
-          if(target.health<=0){target.health=0;target.alive=false;const killer=players.get(b.owner);if(killer)killer.kills++;dropWeapon(target.weapon,target.x+21,target.y+27);io.emit('playerDied',{victimId:target.id,killerId:b.owner});finishIfNeeded();}
+    for (let i=bullets.length-1; i>=0; i--) {
+      const b=bullets[i]; b.x+=b.vx*dt; b.y+=b.vy*dt; b.life-=dt*1000;
+      if (b.x<0||b.x>WORLD.width||b.y<0||b.y>WORLD.height||b.life<=0) { bullets.splice(i,1); continue; }
+      const hitPlatform=currentMap.platforms.some(([x,y,w,h])=>b.x>=x&&b.x<=x+w&&b.y>=y-4&&b.y<=y+h);
+      if (hitPlatform) { bullets.splice(i,1); continue; }
+      for (const target of players.values()) {
+        if (!target.alive||target.id===b.owner) continue;
+        if (b.x>target.x-6&&b.x<target.x+48&&b.y>target.y-6&&b.y<target.y+60) {
+          bullets.splice(i,1); target.health-=b.damage;
+          if (target.health<=0) {
+            target.health=0; target.alive=false;
+            const killer=players.get(b.owner); if(killer)killer.kills++;
+            dropWeapon(target.weapon,target.x+21,target.y+27);
+            io.emit('playerDied',{victimId:target.id,killerId:b.owner}); finishIfNeeded();
+          }
           break;
         }
       }
     }
   }
-  io.emit('state',{players:[...players.values()].map(p=>({id:p.id,name:p.name,x:p.x,y:p.y,alive:p.alive,health:p.health,weapon:p.weapon,angle:p.angle,kills:p.kills,grounded:p.grounded})),drops:[...drops.values()],bullets,map:publicMap(),matchStarted,waitingFor:Math.max(0,MAX_PLAYERS-players.size)});
+  io.emit('state',{players:[...players.values()].map(p=>({id:p.id,name:p.name,x:p.x,y:p.y,alive:p.alive,health:p.health,weapon:p.weapon,angle:p.angle,kills:p.kills,grounded:p.grounded})),drops:[...drops.values()],bullets,map:publicMap(),matchStarted,waitingFor:Math.max(0,MIN_PLAYERS-players.size)});
 },TICK);
 
 server.listen(PORT,()=>console.log(`Neon Arena listo en el puerto ${PORT}`));

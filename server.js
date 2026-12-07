@@ -9,11 +9,11 @@ const server = http.createServer(app);
 const io = new Server(server, { transports: ['websocket', 'polling'] });
 const publicDir = path.join(__dirname, 'public');
 
-// Inject the art layer without opening another Socket.IO connection/player slot.
+// Load this wrapper synchronously before the page creates its single game socket.
 app.get('/', (_req, res, next) => {
   fs.readFile(path.join(publicDir, 'index.html'), 'utf8', (err, html) => {
     if (err) return next(err);
-    res.type('html').send(html.replace('</head>', '  <script src="/weapon-art.js" defer></script>\n</head>'));
+    res.type('html').send(html.replace('</head>', '  <script src="/weapon-art.js"></script>\n</head>'));
   });
 });
 app.use(express.static(publicDir));
@@ -57,29 +57,33 @@ function spawnPosition(playerIndex=0){
 }
 function setSpawnStats(p,x){
   const c=getCharacter(p.characterId);
-  Object.assign(p,{x,y:WORLD.floor-PLAYER_H,vx:0,vy:0,health:c.health,maxHealth:c.health,alive:true,grounded:true,weapon:choose(WEAPONS),lastShot:0,angle:0,kills:0,input:{left:false,right:false,jump:false}});
+  Object.assign(p,{x,y:WORLD.floor-PLAYER_H,vx:0,vy:0,health:c.health,maxHealth:c.health,alive:true,grounded:true,facing:1,weapon:choose(WEAPONS),lastShot:0,angle:0,kills:0,jumpHeld:false,jumpQueued:false,input:{left:false,right:false,jump:false}});
 }
 function scheduleMatchStart(){if(players.size<MIN_PLAYERS||matchStarted||startTimer||winnerTimer)return;startTimer=setTimeout(()=>{startTimer=null;if(players.size>=MIN_PLAYERS&&!matchStarted)beginMatch();},1000);}
-function beginMatch(){
-  if(players.size<MIN_PLAYERS)return;
-  clearTimeout(startTimer);startTimer=null;clearTimeout(winnerTimer);winnerTimer=null;
-  matchStarted=true;currentMap=choose(MAPS);bullets=[];drops.clear();
-  [...players.values()].forEach((p,i)=>setSpawnStats(p,[120,500,880,1260][i]));
-  io.emit('matchStarted',{map:publicMap()});
-}
+function beginMatch(){if(players.size<MIN_PLAYERS)return;clearTimeout(startTimer);startTimer=null;clearTimeout(winnerTimer);winnerTimer=null;matchStarted=true;currentMap=choose(MAPS);bullets=[];drops.clear();[...players.values()].forEach((p,i)=>setSpawnStats(p,[120,500,880,1260][i]));io.emit('matchStarted',{map:publicMap()});}
 function addLatePlayer(p){const pos=spawnPosition();setSpawnStats(p,pos.x);io.emit('playerJoined',{playerId:p.id,playerName:p.name});}
 function dropWeapon(weapon,x,y){const id=`drop-${Date.now()}-${Math.random().toString(36).slice(2)}`;drops.set(id,{id,weapon:{...weapon},x,y});}
 function finishIfNeeded(){const alive=[...players.values()].filter(p=>p.alive);if(matchStarted&&players.size>=MIN_PLAYERS&&alive.length<=1){matchStarted=false;io.emit('matchWon',{winnerId:alive[0]?.id||null,winnerName:alive[0]?.name||'Nadie'});winnerTimer=setTimeout(()=>{winnerTimer=null;if(players.size>=MIN_PLAYERS)beginMatch();else scheduleMatchStart();},6000);}}
 io.on('connection',socket=>{
   if(players.size>=MAX_PLAYERS){socket.emit('serverFull');socket.disconnect(true);return;}
   const index=players.size;
-  const p={id:socket.id,name:`Jugador ${index+1}`,characterId:CHARACTERS[index%CHARACTERS.length].id,x:[120,500,880,1260][index],y:WORLD.floor-PLAYER_H,vx:0,vy:0,health:100,maxHealth:100,alive:true,grounded:true,weapon:choose(WEAPONS),lastShot:0,angle:0,kills:0,input:{left:false,right:false,jump:false}};
+  const p={id:socket.id,name:`Jugador ${index+1}`,characterId:CHARACTERS[index%CHARACTERS.length].id,x:[120,500,880,1260][index],y:WORLD.floor-PLAYER_H,vx:0,vy:0,health:100,maxHealth:100,alive:true,grounded:true,facing:1,weapon:choose(WEAPONS),lastShot:0,angle:0,kills:0,jumpHeld:false,jumpQueued:false,input:{left:false,right:false,jump:false}};
   players.set(socket.id,p);
   if(matchStarted)addLatePlayer(p);
   socket.emit('init',{id:socket.id,world:WORLD,map:publicMap(),characters:CHARACTERS,matchStarted});scheduleMatchStart();
   socket.on('name',name=>{if(typeof name==='string'&&name.trim())p.name=name.trim().slice(0,16);});
   socket.on('selectCharacter',id=>{if(!matchStarted&&CHARACTERS.some(c=>c.id===id)){p.characterId=id;p.health=getCharacter(id).health;p.maxHealth=p.health;}});
-  socket.on('input',input=>{if(!p.alive||!input||typeof input!=='object')return;const jump=!!input.jump;p.input={left:!!input.left,right:!!input.right,jump:jump&&!p.input.jump};if(Number.isFinite(input.angle))p.angle=Math.max(-Math.PI,Math.min(Math.PI,input.angle));if(input.shoot)shoot(p);});
+  socket.on('input',input=>{
+    if(!p.alive||!input||typeof input!=='object')return;
+    const jump=!!input.jump;
+    if(jump&&!p.jumpHeld)p.jumpQueued=true;
+    p.jumpHeld=jump;
+    p.input={left:!!input.left,right:!!input.right,jump:false};
+    const horizontal=(p.input.right?1:0)-(p.input.left?1:0);
+    if(horizontal)p.facing=horizontal;
+    if(Number.isFinite(input.angle))p.angle=Math.max(-Math.PI,Math.min(Math.PI,input.angle));
+    if(input.shoot)shoot(p);
+  });
   socket.on('pickup',({id,accept}={})=>{if(!p.alive)return;const d=drops.get(id);if(!d||Math.hypot(p.x+21-d.x,p.y+27-d.y)>82)return;if(accept===true){const old=p.weapon;p.weapon={...d.weapon};drops.delete(id);dropWeapon(old,p.x+21,p.y+27);}});
   socket.on('disconnect',()=>{players.delete(socket.id);if(players.size<MIN_PLAYERS){matchStarted=false;clearTimeout(startTimer);startTimer=null;clearTimeout(winnerTimer);winnerTimer=null;}else{finishIfNeeded();scheduleMatchStart();}});
 });
@@ -92,7 +96,8 @@ setInterval(()=>{
       if(!p.alive)continue;
       const c=getCharacter(p.characterId),dir=(p.input.right?1:0)-(p.input.left?1:0);
       p.vx=dir*c.speed;p.x=Math.max(0,Math.min(WORLD.width-PLAYER_W,p.x+p.vx*dt));
-      if(p.input.jump&&p.grounded){p.vy=-c.jump;p.grounded=false;}p.input.jump=false;
+      if(p.jumpQueued&&p.grounded){p.vy=-c.jump;p.grounded=false;}
+      p.jumpQueued=false;
       p.vy=Math.min(900,p.vy+1500*dt);
       const oldBottom=p.y+PLAYER_H;p.y+=p.vy*dt;p.grounded=false;
       if(p.vy>=0){
@@ -107,14 +112,10 @@ setInterval(()=>{
       if(currentMap.platforms.some(([x,y,w,h])=>b.x>=x&&b.x<=x+w&&b.y>=y-4&&b.y<=y+h)){bullets.splice(i,1);continue;}
       for(const target of players.values()){
         if(!target.alive||target.id===b.owner)continue;
-        if(b.x>target.x-6&&b.x<target.x+PLAYER_W+6&&b.y>target.y-6&&b.y<target.y+PLAYER_H+6){
-          bullets.splice(i,1);target.health-=b.damage;
-          if(target.health<=0){target.health=0;target.alive=false;const killer=players.get(b.owner);if(killer)killer.kills++;dropWeapon(target.weapon,target.x+21,target.y+27);io.emit('playerDied',{victimId:target.id,killerId:b.owner});finishIfNeeded();}
-          break;
-        }
+        if(b.x>target.x-6&&b.x<target.x+PLAYER_W+6&&b.y>target.y-6&&b.y<target.y+PLAYER_H+6){bullets.splice(i,1);target.health-=b.damage;if(target.health<=0){target.health=0;target.alive=false;const killer=players.get(b.owner);if(killer)killer.kills++;dropWeapon(target.weapon,target.x+21,target.y+27);io.emit('playerDied',{victimId:target.id,killerId:b.owner});finishIfNeeded();}break;}
       }
     }
   }
-  io.emit('state',{players:[...players.values()].map(p=>({id:p.id,name:p.name,x:p.x,y:p.y,vx:p.vx,vy:p.vy,alive:p.alive,health:p.health,maxHealth:p.maxHealth,weapon:p.weapon,angle:p.angle,kills:p.kills,grounded:p.grounded,characterId:p.characterId})),drops:[...drops.values()],bullets,map:publicMap(),matchStarted,waitingFor:Math.max(0,MIN_PLAYERS-players.size)});
+  io.emit('state',{players:[...players.values()].map(p=>({id:p.id,name:p.name,x:p.x,y:p.y,vx:p.vx,vy:p.vy,alive:p.alive,health:p.health,maxHealth:p.maxHealth,weapon:p.weapon,angle:p.angle,facing:p.facing,kills:p.kills,grounded:p.grounded,characterId:p.characterId})),drops:[...drops.values()],bullets,map:publicMap(),matchStarted,waitingFor:Math.max(0,MIN_PLAYERS-players.size)});
 },TICK);
 server.listen(PORT,()=>console.log(`Neon Arena listo en el puerto ${PORT}`));
